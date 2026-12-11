@@ -1,0 +1,1419 @@
+---
+title: "Board Governance and Earnings Quality"
+author:
+  - "Chan Cheuk Lam 3036270467"
+  - "Wong Hiu Ming 3036081775"
+  - "Wong Lok Hei 3036080953"
+date: "2026-11-24"
+output:
+  pdf_document:
+    toc: false
+    number_sections: true
+    keep_tex: false
+    pandoc_args:
+      - "--variable=fontsize=12pt"
+      - "--variable=linestretch=1.5"
+header-includes:
+  - \renewcommand{\and}{\\}
+  - \usepackage{booktabs}
+  - \usepackage{setspace}
+  - \onehalfspacing
+---
+\maketitle
+\thispagestyle{empty}
+
+\newpage
+\tableofcontents
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+library(knitr)
+library(tidyverse)
+library(dbplyr)
+library(dplyr)
+library(kableExtra)
+library(DBI)
+library(broom)
+library(RPostgres)
+library(lubridate)
+library(zoo)
+library(rsample)
+library(purrr)
+library(tibble)
+```
+
+\newpage
+
+```{r wrds-connect, eval=FALSE}
+wrds <- dbConnect(
+  Postgres(),
+  host     = "wrds-pgdata.wharton.upenn.edu",
+  port     = 9737,
+  sslmode  = "require",
+  dbname   = "wrds",
+  user     = "cheuklam121",
+  password = ""
+)
+```
+
+```{r wrds-comp-crsp, eval=FALSE}
+comp <- wrds %>%
+  tbl(in_schema("comp", "funda")) %>%
+  filter(
+    fyear >= 2015,
+    fyear <= 2026,
+    indfmt == "INDL",
+    datafmt == "STD",
+    consol == "C",
+    popsrc == "D"
+  ) %>%
+  select(
+    gvkey, iid, tic, cusip, datadate, fyear, fyr, pddur,
+    curcd, curncd, currtr, exchg, sich,
+    at, act, ch, che, lct, dlc, txp, dp, oiadp,
+    dltt, ceq, csho, prcc_f, oibdp
+  ) %>%
+  collect()
+
+ccm_link <- tbl(wrds, in_schema("crsp", "ccmxpf_lnkhist")) %>%
+  filter(
+    linktype %in% c("LU", "LC"),
+    linkprim %in% c("P", "C")
+  ) %>%
+  select(gvkey, lpermno, lpermco, linkdt, linkenddt) %>%
+  collect() %>%
+  rename_with(tolower)
+
+crsp_msf <- tbl(wrds, in_schema("crsp", "msf")) %>%
+  filter(date >= as.Date("2016-01-01"), date <= as.Date("2026-12-31")) %>%
+  select(permno, permco, date, ret, prc, shrout) %>%
+  collect()
+
+crsp_msi <- tbl(wrds, in_schema("crsp", "msi")) %>%
+  filter(date >= as.Date("2016-01-01"), date <= as.Date("2026-12-31")) %>%
+  select(date, vwretd, ewretd) %>%
+  collect()
+
+saveRDS(comp, "C:/Users/cheuklam/Downloads/final_project/comp_funda.rds")
+saveRDS(ccm_link, "C:/Users/cheuklam/Downloads/final_project/ccm_link.rds")
+saveRDS(crsp_msf, "C:/Users/cheuklam/Downloads/final_project/crsp_msf.rds")
+saveRDS(crsp_msi, "C:/Users/cheuklam/Downloads/final_project/crsp_msi.rds")
+```
+
+```{r wrds-boardex, eval=FALSE}
+bx_comp_prof <- tbl(wrds, in_schema("boardex_na", "na_wrds_company_profile")) %>%
+  collect()
+saveRDS(bx_comp_prof, "C:/Users/cheuklam/Downloads/final_project/bx_prof_real.rds")
+
+bx_remun <- tbl(wrds, in_schema("boardex_na", "na_dir_standard_remun")) %>%
+  collect()
+saveRDS(bx_remun, "C:/Users/cheuklam/Downloads/final_project/bx_remun.rds")
+
+bx_opts <- tbl(wrds, in_schema("boardex_na", "na_options_compensation")) %>%
+  collect()
+saveRDS(bx_opts, "C:/Users/cheuklam/Downloads/final_project/bx_opts.rds")
+
+bx_board_char <- tbl(wrds, in_schema("boardex_na", "na_board_characteristics")) %>%
+  collect()
+saveRDS(bx_board_char, "C:/Users/cheuklam/Downloads/final_project/bx_board_char.rds")
+
+comp_cik <- wrds %>%
+  tbl(in_schema("comp", "company")) %>%
+  select(gvkey, cik) %>%
+  collect() %>%
+  mutate(cik10 = str_pad(str_trim(as.character(cik)), width = 10, side = "left", pad = "0")) %>%
+  filter(!is.na(cik10), cik10 != "0000000000") %>%
+  distinct(gvkey, cik10)
+saveRDS(comp_cik, "C:/Users/cheuklam/Downloads/final_project/comp_cik.rds")
+```
+
+```{r load-rds}
+comp          <- readRDS("C:/Users/cheuklam/Downloads/final_project/comp_funda.rds")
+ccm_link      <- readRDS("C:/Users/cheuklam/Downloads/final_project/ccm_link.rds")
+crsp_msi      <- readRDS("C:/Users/cheuklam/Downloads/final_project/crsp_msi.rds")
+crsp_msf      <- readRDS("C:/Users/cheuklam/Downloads/final_project/crsp_msf.rds")
+bx_remun      <- readRDS("C:/Users/cheuklam/Downloads/final_project/bx_remun.rds")
+bx_opts       <- readRDS("C:/Users/cheuklam/Downloads/final_project/bx_opts.rds")
+bx_board_char <- readRDS("C:/Users/cheuklam/Downloads/final_project/bx_board_char.rds")
+bx_prof_real  <- readRDS("C:/Users/cheuklam/Downloads/final_project/bx_prof_real.rds")
+comp_cik      <- readRDS("C:/Users/cheuklam/Downloads/final_project/comp_cik.rds")
+```
+
+```{r build-panel}
+remun_10yr <- bx_remun %>%
+  mutate(rep_year = year(annualreportdate)) %>%
+  filter(
+    rep_year >= 2015, rep_year <= 2026,
+    rowtype == "Board Member",
+    currency == "USD"
+  ) %>%
+  mutate(
+    cash_ind = coalesce(salary, 0) + coalesce(bonus, 0),
+    is_ned   = if_else(ned == "Yes", 1, 0, missing = NA_real_)
+  )
+
+board_remun_yr <- remun_10yr %>%
+  group_by(boardid, rep_year) %>%
+  summarise(
+    n_board_obs  = n(),
+    board_ind    = mean(is_ned, na.rm = TRUE),
+    mean_cash    = mean(cash_ind, na.rm = TRUE),
+    mean_totcomp = mean(totalcompensation, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+opts_yr <- bx_opts %>%
+  mutate(rep_year = year(annualreportdate)) %>%
+  filter(
+    rep_year >= 2015, rep_year <= 2026,
+    currency == "USD"
+  ) %>%
+  mutate(
+    opt_val_ind = coalesce(exestvalue, 0) + coalesce(unexestvalue, 0)
+  ) %>%
+  group_by(boardid, rep_year) %>%
+  summarise(
+    mean_opt_val = mean(opt_val_ind, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+board_char_yr <- bx_board_char %>%
+  mutate(rep_year = year(as.Date(annualreportdate))) %>%
+  filter(
+    rep_year >= 2015, rep_year <= 2026,
+    rowtype == "Overall Board Characteristics"
+  ) %>%
+  group_by(boardid, rep_year) %>%
+  summarise(
+    totcurrnolstdbrd = mean(totcurrnolstdbrd, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(totcurrnolstdbrd = if_else(is.nan(totcurrnolstdbrd), NA_real_, totcurrnolstdbrd))
+
+bx_panel <- board_remun_yr %>%
+  left_join(opts_yr, by = c("boardid", "rep_year")) %>%
+  left_join(board_char_yr, by = c("boardid", "rep_year")) %>%
+  mutate(
+    mean_opt_val = coalesce(mean_opt_val, 0),
+    tot_pay_calc = coalesce(mean_cash, 0) + mean_opt_val,
+    opt_share    = if_else(tot_pay_calc > 0, mean_opt_val / tot_pay_calc, 0),
+    ln_cash_pay  = if_else(!is.na(mean_cash) & mean_cash >= 0, log1p(mean_cash), NA_real_)
+  )
+
+bx_to_gvkey <- bx_prof_real %>%
+  mutate(cik10 = str_pad(str_trim(as.character(cikcode)), width = 10, side = "left", pad = "0")) %>%
+  filter(!is.na(cik10), cik10 != "0000000000") %>%
+  select(boardid, cik10, ticker, isin) %>%
+  distinct(boardid, cik10, .keep_all = TRUE) %>%
+  inner_join(comp_cik, by = "cik10") %>%
+  distinct(boardid, gvkey, .keep_all = TRUE)
+
+bx_to_crsp <- bx_to_gvkey %>%
+  inner_join(ccm_link, by = "gvkey", relationship = "many-to-many") %>%
+  mutate(
+    linkenddt = coalesce(as.Date(linkenddt), Sys.Date()),
+    linkdt    = as.Date(linkdt)
+  ) %>%
+  rename(permno = lpermno)
+
+comp_clean <- comp %>%
+  rename_with(tolower) %>%
+  arrange(gvkey, fyear) %>%
+  group_by(gvkey) %>%
+  mutate(
+    lag_at       = lag(at),
+    lag_act      = lag(act),
+    lag_ch       = lag(ch),
+    lag_lct      = lag(lct),
+    lag_dlc      = lag(dlc),
+    lag_txp      = lag(txp),
+    avg_at       = 0.5 * (lag_at + at),
+    dca          = act - lag_act,
+    dcash        = ch - lag_ch,
+    dcl          = lct - lag_lct,
+    dstd         = dlc - lag_dlc,
+    dtp          = txp - lag_txp,
+    accruals_raw = (dca - dcash) - (dcl - dstd - dtp) - coalesce(dp, 0)
+  ) %>%
+  ungroup() %>%
+  filter(
+    fyear >= 2016,
+    !is.na(avg_at), avg_at > 0,
+    !is.na(at), at > 0
+  ) %>%
+  mutate(
+    acc_comp    = accruals_raw / avg_at,
+    abs_acc     = abs(acc_comp),
+    roa         = oiadp / avg_at,
+    ln_assets   = log(at),
+    leverage    = (coalesce(dlc, 0) + coalesce(dltt, 0)) / at,
+    mtb         = if_else(!is.na(ceq) & ceq > 0, (prcc_f * csho) / ceq, NA_real_),
+    datadate    = as.Date(datadate),
+    filing_date = datadate %m+% months(4),
+    fil_year    = year(filing_date),
+    fil_month   = month(filing_date)
+  )
+
+bx_clean <- bx_panel %>%
+  filter(rep_year >= 2016) %>%
+  distinct(boardid, rep_year, .keep_all = TRUE)
+
+bx_to_crsp_dedup <- bx_to_crsp %>%
+  arrange(gvkey, desc(linkenddt), desc(linkdt)) %>%
+  distinct(boardid, gvkey, permno, .keep_all = TRUE)
+
+panel_gov_comp <- comp_clean %>%
+  inner_join(bx_to_crsp_dedup, by = "gvkey", relationship = "many-to-many") %>%
+  filter(
+    datadate >= linkdt,
+    datadate <= linkenddt
+  ) %>%
+  inner_join(bx_clean, by = c("boardid", "fyear" = "rep_year")) %>%
+  distinct(gvkey, fyear, .keep_all = TRUE)
+
+crsp_ret_12m <- crsp_msf %>%
+  rename_with(tolower) %>%
+  mutate(date = as.Date(date)) %>%
+  inner_join(
+    crsp_msi %>% rename_with(tolower) %>% mutate(date = as.Date(date)),
+    by = "date"
+  ) %>%
+  mutate(
+    abn_ret = ret - vwretd,
+    year    = year(date),
+    month   = month(date)
+  ) %>%
+  arrange(permno, date) %>%
+  group_by(permno) %>%
+  mutate(
+    cum_ret_12m = rollapply(abn_ret, width = 12, FUN = sum, align = "left", fill = NA_real_)
+  ) %>%
+  ungroup() %>%
+  select(permno, year, month, cum_ret_12m)
+
+reg_data <- panel_gov_comp %>%
+  left_join(
+    crsp_ret_12m,
+    by = c("permno", "fil_year" = "year", "fil_month" = "month")
+  )
+
+dir.create("data_clean", showWarnings = FALSE)
+saveRDS(reg_data, "data_clean/reg_data.rds")
+
+winsorize_vec <- function(x, probs = c(0.01, 0.99)) {
+  if (!is.numeric(x)) return(x)
+  q <- quantile(x, probs = probs, na.rm = TRUE)
+  pmin(pmax(x, q[1]), q[2])
+}
+
+reg_prep <- reg_data %>%
+  mutate(
+    curr_boards = totcurrnolstdbrd,
+    sich_clean  = na_if(trimws(as.character(sich)), ""),
+    ind2_code   = if_else(!is.na(sich_clean) & nchar(sich_clean) >= 2, substr(sich_clean, 1, 2), NA_character_),
+    fyear_fac   = droplevels(factor(fyear)),
+    ind2_fac    = droplevels(factor(ind2_code)),
+    across(
+      c(
+        abs_acc, acc_comp, roa, cum_ret_12m,
+        board_ind, opt_share, ln_cash_pay, curr_boards,
+        ln_assets, leverage, mtb
+      ),
+      ~ winsorize_vec(.x, probs = c(0.01, 0.99))
+    )
+  )
+
+df_eq <- reg_prep %>%
+  filter(
+    is.finite(abs_acc), is.finite(acc_comp), is.finite(roa),
+    is.finite(board_ind), is.finite(opt_share), is.finite(ln_cash_pay),
+    is.finite(curr_boards), is.finite(ln_assets), is.finite(leverage), is.finite(mtb),
+    !is.na(fyear_fac), !is.na(ind2_fac)
+  ) %>%
+  mutate(
+    fyear_fac = droplevels(fyear_fac),
+    ind2_fac  = droplevels(ind2_fac)
+  )
+
+df_ret <- reg_prep %>%
+  filter(
+    is.finite(cum_ret_12m),
+    is.finite(board_ind), is.finite(opt_share), is.finite(ln_cash_pay),
+    is.finite(curr_boards), is.finite(ln_assets), is.finite(leverage), is.finite(mtb),
+    !is.na(fyear_fac), !is.na(ind2_fac)
+  ) %>%
+  mutate(
+    fyear_fac = droplevels(fyear_fac),
+    ind2_fac  = droplevels(ind2_fac)
+  )
+```
+
+# Introduction
+
+## Research Background and Motivation
+
+In light of the separation between ownership and control, shareholders delegate day-to-day decisions to managers whose interests may not always align with their own (Jensen & Meckling, 1976). One area where this conflict becomes visible is financial reporting, since managers control the accounting system and could use their discretion over accruals to smooth, inflate, or otherwise shape reported earnings. As a result, earnings become a less reliable signal of the firm's performance, which hurts the investors, lenders, and regulators who rely on them (Dechow, Sloan, & Sweeney, 1995). This paper refers to the reliability of reported earnings as *earnings quality*.
+
+The board of directors is the primary internal mechanism to limit this problem, as it approves major decisions, oversees financial reporting, and sets executive pay (Fama & Jensen, 1983). Nevertheless, its effectiveness depends on who sits on it, how its members are paid, and how much attention they can give to the firm. Therefore, this paper explores board independence, the structure of director compensation, and the number of boards on which directors serve, and examines how they relate to earnings quality, accounting performance, and future stock returns.
+
+## Research Questions
+
+This paper is organised around four research questions:
+
+1. To what extent are more independent boards associated with higher-quality earnings?
+2. Does option-based versus cash director pay affect earnings quality and accounting performance?
+3. Is the number of boards on which directors serve associated with earnings quality?
+4. Is stronger board governance associated with superior future abnormal returns?
+
+## Hypothesis Development
+
+### Board Independence and Earnings Quality
+
+**H1: Board independence is positively associated with earnings quality.**
+
+*Why a positive association.* Independent directors have no employment or business ties to management, so they are less dependent on the CEO for their positions and pay (Fama & Jensen, 1983). They also have reputational capital at stake, as directors of firms that restate earnings or commit fraud may lose other board seats (Srinivasan, 2005). Consistent with this, earlier studies link outsider-dominated boards and audit committees to less earnings management and fewer fraud cases (Beasley, 1996; Klein, 2002).
+
+*Why it could be negative.* However, independence does not automatically lead to effective monitoring. Outside directors know less about the firm than insiders, so they may fail to detect the manipulation of complex accruals (Adams & Ferreira, 2007; Coles, Daniel, & Naveen, 2008). Furthermore, much independence is mandated by listing rules and could reflect compliance rather than genuine oversight, and causality may run in reverse if firms with reporting problems add outside directors to repair their credibility. As the two views suggest opposite signs, the sign is an empirical question, but this paper states H1 in the direction supported by the monitoring argument.
+
+### Director Pay Structure, Earnings Management, and Performance
+
+**H2: A higher share of option-based pay relative to cash pay changes directors' monitoring incentives, with potentially different effects on earnings management and on accounting performance.**
+
+The two outcomes are discussed separately because the economic channels differ. Firstly, for *earnings management*, option pay could work in two opposite ways. On the one hand, it ties directors' wealth to the share price, which may strengthen their incentive to scrutinise reported earnings (Yermack, 2004). On the other hand, options pay off more when the share price rises, so option-heavy directors might tolerate income-increasing accruals that support the stock price.
+
+Secondly, for *accounting performance* (ROA), the relation is not simply the mirror image. If option pay improves strategic oversight, ROA should rise regardless of reporting quality, whereas excessive risk-taking or a short-term focus may lower it. In addition, earnings are part of the ROA numerator, so upward earnings management could raise reported ROA without any real improvement. Therefore, this paper does not assume that the option pay ratio affects earnings management and ROA in the same direction, and tests them separately with the level of cash pay controlled for.
+
+### Director Busyness and Earnings Quality
+
+**H3: The number of boards on which directors serve at the same time is associated with earnings quality.**
+
+The direction is also open to debate. Admittedly, directors with many seats may be unable to devote enough time to any single firm, which could weaken monitoring (Fich & Shivdasani, 2006). However, they are also in demand because they are skilled and protect valuable reputations, which could improve monitoring (Ferris, Jagannathan, & Pritchard, 2003; Field, Lowry, & Mkrtchyan, 2013). Thus, H3 is stated without a predicted sign.
+
+### Governance and Future Abnormal Returns
+
+**H4: Stronger board governance is associated with superior future abnormal stock returns.**
+
+If governance improves reporting quality but investors do not fully price this in, firms with stronger governance should earn higher returns after their disclosures become public (Gompers, Ishii, & Metrick, 2003), especially since poor accrual quality is known to be priced with a delay (Sloan, 1996). Nevertheless, if markets price governance quickly, abnormal returns would be zero, or earlier return differences may reflect expectation errors rather than mispricing (Core, Guay, & Rusticus, 2006). Therefore, this paper tests whether governance in fiscal year *t* predicts 12-month cumulative market-adjusted returns starting four months after fiscal year-end.
+
+Because larger $\vert{}EQ_{i,t}\vert{}$ indicates lower earnings quality (greater accrual distortion), the positive monitoring hypothesis under H1 predicts a negative coefficient on $\vert{}EQ_{i,t}\vert{}$.
+
+**Summary of hypotheses**
+
+```{r hyp-table}
+hyp_tbl <- tribble(
+  ~Hypothesis, ~Explanatory, ~Outcome, ~Prediction,
+  "H1", "Board independence (IND)", "Absolute accruals (|EQ|)", "Negative (monitoring)",
+  "H2", "Option pay share (OPT_MIX)", "Absolute accruals (|EQ|)", "Ambiguous",
+  "H2", "Option pay share (OPT_MIX)", "ROA", "Ambiguous",
+  "H3", "Current listed boards (CURR_BOARDS)", "Absolute accruals (|EQ|)", "Ambiguous",
+  "H4", "Governance measures", "12m abnormal return (CAR)", "Positive"
+)
+
+kable(hyp_tbl, booktabs = TRUE, linesep = "", caption = NULL) %>%
+  kable_styling(position = "center", font_size = 9) %>%
+  row_spec(0, bold = TRUE)
+```
+
+## Scope of the Study
+
+The analysis covers fiscal years 2016 through 2026 (using 2015 as a one-year lag buffer), and the final sample is described in Section 2 and summarised in Section 3. The remainder of this paper is organised as follows: Section 2 describes the data and variables, Section 3 summarises the sample, Section 4 presents the hypothesis tests, Section 5 reports diagnostics and robustness checks, and Section 6 concludes.
+
+\newpage
+
+# Data Sources, Sample Construction, and Variable Definitions
+
+## WRDS Data Pipeline and Sample Filtering
+
+To examine how board governance, director remuneration structure, and concurrent board commitments relate to earnings quality, accounting profitability, and subsequent stock returns, we construct a multi-year panel of U.S. publicly traded firms using data extracted from Wharton Research Data Services (WRDS) across three core databases: BoardEx North America, Compustat North America, and CRSP. Specifically, we draw board-level and director-level governance and remuneration attributes from BoardEx North America (`na_wrds_company_profile`, `na_dir_standard_remun`, `na_options_compensation`, and `na_board_characteristics`), annual accounting fundamentals and industry classifications from Compustat (`comp.funda` and `comp.company`), and monthly security and market index return series from CRSP (`crsp.ccmxpf_lnkhist`, `crsp.msf`, and `crsp.msi`).
+
+At extraction, Compustat annual fundamentals (`comp.funda`) are filtered to standard industrial and consolidated reporting screens (`indfmt == "INDL"`, `datafmt == "STD"`, `consol == "C"`, and `popsrc == "D"`) across fiscal years 2015 through 2026, retaining 2015 as a one-year lag buffer so balance-sheet changes and average total assets can be computed starting in fiscal year 2016. CRSP monthly stock (`crsp.msf`) and market index (`crsp.msi`) series are retrieved over 2016-01-01 through 2026-12-31, while BoardEx remuneration, option compensation, and board characteristic feeds are filtered to report years from 2015 through 2026.
+
+Because BoardEx, Compustat, and CRSP use distinct entity identifiers and reporting dates, we link datasets in four sequential steps:
+
+1. **BoardEx-to-Compustat Linking via 10-Digit CIK:** From BoardEx company profiles (`na_wrds_company_profile`) and Compustat firm headers (`comp.company`), we standardize CIK identifiers into 10-digit zero-padded strings (`cik10`), exclude missing or zero CIKs, and match `boardid` to `gvkey`.
+2. **Compustat-to-CRSP Link Window Alignment:** Using the CRSP-Compustat Merged link history (`ccmxpf_lnkhist`) restricted to link types `LU` and `LC` and primary link flags `P` and `C`, we map `gvkey` to CRSP `permno` (replacing open-ended `linkenddt` values with the extraction date) and retain Compustat observations whose fiscal period-end (`datadate`) falls within `[linkdt, linkenddt]`, deduplicating to a single record per `(gvkey, fyear)`.
+3. **BoardEx Firm-Year Aggregation:** Director remuneration records (`rowtype == "Board Member"`, `currency == "USD"`) are aggregated to `(boardid, rep_year)` to compute board independence and average cash pay, merged with option compensation values (`exestvalue + unexestvalue` in USD) and overall board characteristics (`rowtype == "Overall Board Characteristics"`), including current listed board seats (`totcurrnolstdbrd`), and joined to Compustat by `boardid` and fiscal/report year (`fyear == rep_year`).
+4. **Post-Disclosure Forward Return Alignment:** To ensure accounting information is publicly available prior to measuring subsequent stock returns, we set an assumed filing date four months after fiscal year-end (`filing_date = datadate %m+% months(4)`) and match `(permno, fil_year, fil_month)` to 12-month forward cumulative market-adjusted returns computed from `crsp.msf` and `crsp.msi`.
+
+Before estimating regressions, we clean two-digit SIC industry codes (`ind2_fac`) from `sich`, convert fiscal year (`fyear_fac`) and two-digit industry to factors with `droplevels()`, and winsorize numeric dependent, governance, compensation, busyness, and control variables at the 1st and 99th percentiles on the pre-filter merged panel (`reg_prep`). Finally, we require finite values across model variables and factor levels (`is.finite()` and non-missing `fyear_fac`/`ind2_fac`) to form two complete-case analysis samples: `df_eq` ($N = 26,101$ firm-year observations) for the earnings quality and profitability regressions, and `df_ret` ($N = 24,751$ firm-year observations) for the baseline 12-month forward abnormal return regression (with $N = 18,116$ when adding `abs_acc` in the channel check, as requiring current and lagged working-capital inputs excludes firms missing balance-sheet accrual components). For fiscal years ending in late 2025 or 2026, forward 12-month return windows extending past the end of the CRSP return file are naturally right-censored and excluded from `df_ret`. Table 2 summarizes sample construction across each analytical sample.
+
+```{r sample-attrition-table}
+n_ret_eq_sub <- sum(is.finite(df_ret$abs_acc))
+
+attrition_tbl <- tribble(
+  ~`Sample Construction Step`, ~`Firm-Year Rows`, ~`Notes / Filter Applied`,
+  "Merged panel before final filtering (reg_data)", format(nrow(reg_data), big.mark = ","),
+  "Compustat (fyear >= 2016 with 2015 lag buffer), CIK/CCM link, and BoardEx panel joined",
+
+  "Complete cases for Earnings Quality & ROA (df_eq)", format(nrow(df_eq), big.mark = ","),
+  "Finite abs_acc, acc_comp, roa, governance/pay/busyness predictors, controls, and valid fyear_fac / ind2_fac",
+
+  "Complete cases for 12m Abnormal Returns (df_ret)", format(nrow(df_ret), big.mark = ","),
+  "Finite cum_ret_12m, governance/pay/busyness predictors, controls, and valid fyear_fac / ind2_fac",
+
+  "12m Abnormal Returns + |Accruals| channel (m_ret_eq)", format(n_ret_eq_sub, big.mark = ","),
+  "Subsample of df_ret with non-missing abs_acc when abs_acc is added as a regressor"
+)
+
+kable(
+  attrition_tbl,
+  format = "latex",
+  booktabs = TRUE,
+  escape = TRUE,
+  caption = "Sample Construction and Filtering Summary",
+  align = c("l", "r", "l")
+) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 9) %>%
+  row_spec(0, bold = TRUE) %>%
+  column_spec(1, width = "5.0cm") %>%
+  column_spec(2, width = "2.2cm") %>%
+  column_spec(3, width = "7.3cm")
+```
+
+### Variable Definitions and Data Sources
+
+Table 3 documents the dependent variables, governance and compensation predictors, firm controls, and fixed effects used across our five regression models in Section 4.
+
+```{r var-definitions-table}
+var_def_tbl <- tribble(
+  ~Variable, ~Role, ~`Definition and Measurement`, ~`WRDS Source`,
+  "\\texttt{abs\\_acc} ($|EQ_{i,t}|$)", "Dependent (EQ)",
+  "Absolute value of balance-sheet accruals scaled by average total assets ($\\text{avg\\_at}_{i,t} = 0.5(\\text{at}_{t-1} + \\text{at}_t)$)",
+  "Compustat (\\texttt{funda})",
+
+  "\\texttt{acc\\_comp} ($EQ_{i,t}$)", "Dependent (EQ)",
+  "$((\\Delta \\text{act}_t - \\Delta \\text{ch}_t) - (\\Delta \\text{lct}_t - \\Delta \\text{dlc}_t - \\Delta \\text{txp}_t) - \\text{dp}_t) / \\text{avg\\_at}_{i,t}$",
+  "Compustat (\\texttt{funda})",
+
+  "\\texttt{roa} ($ROA_{i,t}$)", "Dependent (Perf.)",
+  "Operating income after depreciation divided by average total assets ($\\text{oiadp}_t / \\text{avg\\_at}_{i,t}$)",
+  "Compustat (\\texttt{funda})",
+
+  "\\texttt{cum\\_ret\\_12m} ($CAR_{i,t+1}$)", "Dependent (Return)",
+  "12-month rolling sum of monthly market-adjusted returns ($\\text{ret} - \\text{vwretd}$) starting at \\texttt{datadate \\%m+\\% months(4)}",
+  "CRSP (\\texttt{msf}, \\texttt{msi}, \\texttt{ccmxpf\\_lnkhist})",
+
+  "\\texttt{board\\_ind} ($IND_{i,t}$)", "Predictor ($H_1$)",
+  "Board-year share of non-executive directors (\\texttt{ned == \"Yes\"}) in USD board-member records",
+  "BoardEx NA (\\texttt{na\\_dir\\_standard\\_remun})",
+
+  "\\texttt{opt\\_share} ($OPT\\_MIX_{i,t}$)", "Predictor ($H_2$)",
+  "Mean option value (\\texttt{exestvalue + unexestvalue}, missing coalesced to 0) divided by calculated total pay (\\texttt{mean\\_cash + mean\\_opt\\_val}), or \\texttt{0} if zero",
+  "BoardEx NA (\\texttt{na\\_options\\_compensation}, \\texttt{na\\_dir\\_standard\\_remun})",
+
+  "\\texttt{ln\\_cash\\_pay} ($CASH\\_PAY_{i,t}$)", "Predictor ($H_2$)",
+  "\\texttt{log1p(mean\\_cash)} of mean director cash compensation (\\texttt{salary + bonus}, missing coalesced to 0, USD)",
+  "BoardEx NA (\\texttt{na\\_dir\\_standard\\_remun})",
+
+  "\\texttt{curr\\_boards} ($CURR\\_BOARDS_{i,t}$)", "Predictor ($H_3$)",
+  "Board-year mean of \\texttt{totcurrnolstdbrd} (current listed boards) from overall board characteristics",
+  "BoardEx NA (\\texttt{na\\_board\\_characteristics})",
+
+  "\\texttt{ln\\_assets} ($SIZE_{i,t}$)", "Control",
+  "Natural log of total assets ($\\ln(\\text{at}_t)$)",
+  "Compustat (\\texttt{funda})",
+
+  "\\texttt{leverage} ($LEV_{i,t}$)", "Control",
+  "Total debt scaled by total assets ($(\\text{dlc}_t + \\text{dltt}_t) / \\text{at}_t$)",
+  "Compustat (\\texttt{funda})",
+
+  "\\texttt{mtb} ($MTB_{i,t}$)", "Control",
+  "Market value of equity divided by positive book equity ($(\\text{prcc\\_f}_t \\times \\text{csho}_t) / \\text{ceq}_t$, $\\text{ceq}_t > 0$)",
+  "Compustat (\\texttt{funda})",
+
+  "\\texttt{fyear\\_fac}, \\texttt{ind2\\_fac} ($\\gamma_t$, $\\delta_j$)", "Fixed Effects",
+  "Factor indicators for fiscal year (\\texttt{fyear}) and 2-digit SIC industry (\\texttt{substr(sich, 1, 2)})",
+  "Compustat (\\texttt{funda})"
+)
+
+kable(
+  var_def_tbl,
+  format = "latex",
+  booktabs = TRUE,
+  escape = FALSE,
+  caption = "Variable Definitions, Measurements, and WRDS Data Sources"
+) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 9) %>%
+  row_spec(0, bold = TRUE) %>%
+  column_spec(1, width = "3.1cm") %>%
+  column_spec(2, width = "2.1cm") %>%
+  column_spec(3, width = "5.7cm") %>%
+  column_spec(4, width = "3.6cm")
+```
+
+\newpage
+
+# Descriptive Statistics and Exploratory Analysis
+
+## Summary Statistics
+
+```{r desc-stats-table}
+desc_vars <- c(
+  "abs_acc", "acc_comp", "roa", "cum_ret_12m",
+  "board_ind", "opt_share", "ln_cash_pay", "curr_boards",
+  "ln_assets", "leverage", "mtb"
+)
+
+var_pretty_names <- c(
+  "abs_acc"     = "|Accruals|",
+  "acc_comp"    = "Signed Accruals",
+  "roa"         = "ROA",
+  "cum_ret_12m" = "12m Abnormal Return",
+  "board_ind"   = "Board Independence",
+  "opt_share"   = "Option Pay Share",
+  "ln_cash_pay" = "Log Cash Pay",
+  "curr_boards" = "Current Listed Boards",
+  "ln_assets"   = "Log Assets",
+  "leverage"    = "Leverage",
+  "mtb"         = "Market-to-Book"
+)
+
+base_pool <- bind_rows(
+  df_eq %>% mutate(.sample_id = "eq"),
+  df_ret %>% anti_join(df_eq, by = c("gvkey", "fyear")) %>% mutate(.sample_id = "ret_only")
+)
+
+desc_tbl <- map_dfr(desc_vars, function(v) {
+  x <- base_pool[[v]]
+  x <- x[is.finite(x)]
+  qs <- quantile(x, probs = c(0.25, 0.50, 0.75), na.rm = TRUE, names = FALSE)
+  tibble(
+    Variable = recode(v, !!!var_pretty_names),
+    N        = format(length(x), big.mark = ","),
+    Mean     = sprintf("%.4f", mean(x)),
+    SD       = sprintf("%.4f", sd(x)),
+    P25      = sprintf("%.4f", qs[1]),
+    Median   = sprintf("%.4f", qs[2]),
+    P75      = sprintf("%.4f", qs[3])
+  )
+})
+
+kable(
+  desc_tbl,
+  format = "latex",
+  caption = "Descriptive Statistics Across Governance, Performance, and Control Variables",
+  align = c("l", "r", "r", "r", "r", "r", "r"),
+  booktabs = TRUE
+) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 9) %>%
+  row_spec(0, bold = TRUE)
+```
+
+Table 4 reports the number of non-missing observations, mean, standard deviation, 25th percentile, median, and 75th percentile across the combined estimation pool (`df_eq` and `df_ret`) for our outcome variables (`abs_acc`, `acc_comp`, `roa`, `cum_ret_12m`), board governance, remuneration, and busyness metrics (`board_ind`, `opt_share`, `ln_cash_pay`, `curr_boards`), and firm controls (`ln_assets`, `leverage`, `mtb`) after 1st- and 99th-percentile winsorization. Presenting both central tendencies and interquartile dispersion clarifies how skewed financial ratios and bounded governance or pay shares behave before moving to multivariate fixed-effects estimation.
+
+Across the sample, accrual intensity (`abs_acc`) and signed accruals (`acc_comp`) exhibit positive right skewness, with upper-tail firm-years exceeding the median by a wide margin even after winsorization at the 1st and 99th percentiles. Governance and compensation variables also display notable distributional features: `board_ind` is concentrated at relatively high levels of non-executive representation across U.S. public firms, whereas `opt_share` and `ln_cash_pay` show heavy mass near zero due to missing or zero-valued cash/option components in specific board-years. Meanwhile, `cum_ret_12m` has wider dispersion than annual balance-sheet ratios, reflecting substantial 12-month firm-specific return noise.
+
+```{r median-split-table}
+med_ind <- median(df_eq$board_ind, na.rm = TRUE)
+
+split_df <- df_eq %>%
+  mutate(ind_group = if_else(board_ind >= med_ind, "High Independence", "Low Independence"))
+
+split_vars <- c("abs_acc", "acc_comp", "roa", "opt_share", "curr_boards", "ln_assets")
+
+split_tbl <- map_dfr(split_vars, function(v) {
+  hi <- split_df[[v]][split_df$ind_group == "High Independence"]
+  lo <- split_df[[v]][split_df$ind_group == "Low Independence"]
+  tt <- t.test(hi, lo)
+  tibble(
+    Variable = recode(v, !!!var_pretty_names),
+    `Low Ind. Mean`  = sprintf("%.4f", mean(lo, na.rm = TRUE)),
+    `High Ind. Mean` = sprintf("%.4f", mean(hi, na.rm = TRUE)),
+    `Diff. (High - Low)` = sprintf("%.4f", mean(hi, na.rm = TRUE) - mean(lo, na.rm = TRUE)),
+    `t-stat` = sprintf("%.2f", unname(tt$statistic))
+  )
+})
+
+kable(
+  split_tbl,
+  format = "latex",
+  caption = "Subsample Comparison Across Low vs. High Board Independence (Median Split)",
+  align = c("l", "r", "r", "r", "r"),
+  booktabs = TRUE
+) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 9) %>%
+  row_spec(0, bold = TRUE)
+```
+
+Table 5 compares high- versus low-board-independence subsamples split at the sample median of `board_ind` on `df_eq`, providing an initial descriptive check on $H_1$ and $H_2$. Firms in the higher-independence group exhibit lower accrual magnitude (`abs_acc`), lower signed accruals (`acc_comp`), and higher operating profitability (`roa`) than lower-independence firms, consistent with stronger board oversight curbing aggressive accrual choices while supporting operating performance. However, because univariate splits also differ in firm size (`ln_assets`) and do not hold leverage (`leverage`), market-to-book (`mtb`), industry (`ind2_fac`), or fiscal year (`fyear_fac`) constant, we evaluate formal hypothesis tests in Section 4.
+
+\newpage
+
+## Correlation Analysis
+
+```{r corr-table}
+corr_vars <- c(
+  "abs_acc", "acc_comp", "roa", "cum_ret_12m",
+  "board_ind", "opt_share", "ln_cash_pay", "curr_boards",
+  "ln_assets", "leverage", "mtb"
+)
+
+corr_short_labels <- c(
+  "abs_acc"     = "|Accruals|",
+  "acc_comp"    = "Signed Accruals",
+  "roa"         = "ROA",
+  "cum_ret_12m" = "12m Abn. Return",
+  "board_ind"   = "Board Independence",
+  "opt_share"   = "Option Pay Share",
+  "ln_cash_pay" = "Log Cash Pay",
+  "curr_boards" = "Current Listed Boards",
+  "ln_assets"   = "Log Assets",
+  "leverage"    = "Leverage",
+  "mtb"         = "Market-to-Book"
+)
+
+corr_df <- df_eq %>%
+  select(any_of(corr_vars)) %>%
+  mutate(across(everything(), as.numeric))
+
+pearson_mat  <- cor(corr_df, use = "pairwise.complete.obs", method = "pearson")
+spearman_mat <- cor(corr_df, use = "pairwise.complete.obs", method = "spearman")
+
+k <- ncol(corr_df)
+combo_mat <- matrix("", nrow = k, ncol = k)
+
+for (i in seq_len(k)) {
+  for (j in seq_len(k)) {
+    if (i == j) {
+      combo_mat[i, j] <- "1.000"
+    } else if (i > j) {
+      combo_mat[i, j] <- sprintf("%.3f", pearson_mat[i, j])
+    } else {
+      combo_mat[i, j] <- sprintf("%.3f", spearman_mat[i, j])
+    }
+  }
+}
+
+corr_kable_df <- tibble(
+  Variable = paste0("(", seq_len(k), ") ", recode(colnames(corr_df), !!!corr_short_labels))
+) %>%
+  bind_cols(as_tibble(combo_mat, .name_repair = ~ paste0("(", seq_len(k), ")")))
+
+kable(
+  corr_kable_df,
+  format = "latex",
+  booktabs = TRUE,
+  escape = TRUE,
+  caption = "Pearson (Lower Triangle) and Spearman (Upper Triangle) Correlations",
+  align = c("l", rep("r", k))
+) %>%
+  kable_styling(
+    latex_options = c("hold_position", "scale_down"),
+    font_size = 8
+  ) %>%
+  row_spec(0, bold = TRUE)
+```
+
+Table 6 reports Pearson linear correlations in the lower triangle and Spearman rank correlations in the upper triangle across all eleven study variables, while Figure 1 displays the corresponding annotated correlation heatmap (`geom_tile()` + `geom_text()`) with significance stars. Because Spearman rank correlations evaluate monotonic relationships without being pulled by remaining tail asymmetry or zero-inflated pay variables, comparing both matrices helps verify whether bivariate associations are robust to rank versus linear scaling.
+
+Overall, pairwise correlations among the governance, compensation, and busyness regressors (`board_ind`, `opt_share`, `ln_cash_pay`, `curr_boards`) and firm controls (`ln_assets`, `leverage`, `mtb`) remain moderate rather than collinear, indicating no severe multicollinearity concern in the `lm()` specifications. At the bivariate level, `board_ind` and `opt_share` align negatively with `abs_acc` and positively with `roa`, whereas `curr_boards` shows a modest positive correlation with `abs_acc` and virtually zero bivariate correlation with `roa` before controlling for firm size and fixed effects. Correlations between contemporaneous governance/accrual variables and 12-month forward abnormal returns (`cum_ret_12m`) are modest, foreshadowing weaker return predictability than contemporaneous accounting outcomes.
+
+```{r corr-heatmap, fig.height=4.8, fig.cap="Annotated Correlation Heatmap Across Governance, Outcome, and Control Variables"}
+corr_axis_labels <- c(
+  "abs_acc"     = "|Accruals|",
+  "acc_comp"    = "Signed Accruals",
+  "roa"         = "ROA",
+  "cum_ret_12m" = "12m Abn. Return",
+  "board_ind"   = "Board Ind.",
+  "opt_share"   = "Option Share",
+  "ln_cash_pay" = "Log Cash Pay",
+  "curr_boards" = "Curr. Boards",
+  "ln_assets"   = "Log Assets",
+  "leverage"    = "Leverage",
+  "mtb"         = "MTB"
+)
+
+pairs_grid <- expand.grid(
+  v1 = corr_vars,
+  v2 = corr_vars,
+  stringsAsFactors = FALSE
+)
+
+heat_df <- pmap_dfr(pairs_grid, function(v1, v2) {
+  x <- corr_df[[v1]]
+  y <- corr_df[[v2]]
+  ok <- is.finite(x) & is.finite(y)
+  if (v1 == v2) {
+    tibble(v1 = v1, v2 = v2, r = 1, p_val = 0, label_txt = "1.00")
+  } else {
+    ct <- cor.test(x[ok], y[ok], method = "pearson")
+    stars <- case_when(
+      ct$p.value < 0.01 ~ "***",
+      ct$p.value < 0.05 ~ "**",
+      ct$p.value < 0.10 ~ "*",
+      TRUE ~ ""
+    )
+    tibble(
+      v1 = v1, v2 = v2, r = unname(ct$estimate), p_val = ct$p.value,
+      label_txt = sprintf("%.2f%s", unname(ct$estimate), stars)
+    )
+  }
+}) %>%
+  mutate(
+    v1_lbl = factor(recode(v1, !!!corr_axis_labels), levels = rev(unname(corr_axis_labels[corr_vars]))),
+    v2_lbl = factor(recode(v2, !!!corr_axis_labels), levels = unname(corr_axis_labels[corr_vars]))
+  )
+
+ggplot(heat_df, aes(x = v2_lbl, y = v1_lbl, fill = r)) +
+  geom_tile(color = "white", linewidth = 0.4) +
+  geom_text(aes(label = label_txt), size = 2.4, color = "black") +
+  scale_fill_gradient2(
+    low = "#4575B4", mid = "#FFFFFF", high = "#D73027",
+    midpoint = 0, limits = c(-1, 1), name = "Pearson r"
+  ) +
+  labs(
+    title = "Correlation Heatmap Across Study Variables",
+    subtitle = "* p < 0.10, ** p < 0.05, *** p < 0.01",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_bw() +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.text.x = element_text(angle = 35, hjust = 1)
+  )
+```
+
+\newpage
+
+## Exploratory Visual Trends
+
+Figure 2 plots annual cross-sectional means across fiscal years (`fyear`) for Board Independence (`board_ind`), Option Pay Share (`opt_share`), and Current Listed Boards (`curr_boards`). Tracking these trajectories over the sample window shows whether board composition, option-heavy director pay, and concurrent board commitments evolve systematically over time—providing empirical motivation for including fiscal-year fixed effects (`fyear_fac`) alongside two-digit SIC industry fixed effects (`ind2_fac`) in our regression models.
+
+```{r time-trends-plot, fig.height=6.0, fig.cap="Annual Cross-Sectional Means of Board Independence, Option Pay Share, and Current Listed Boards"}
+trend_df <- df_eq %>%
+  group_by(fyear) %>%
+  summarise(
+    `Board Independence (board_ind)`      = mean(board_ind, na.rm = TRUE),
+    `Option Pay Share (opt_share)`        = mean(opt_share, na.rm = TRUE),
+    `Current Listed Boards (curr_boards)` = mean(curr_boards, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  pivot_longer(
+    cols = -fyear,
+    names_to = "Series",
+    values_to = "Mean_Val"
+  ) %>%
+  mutate(
+    Series = factor(
+      Series,
+      levels = c(
+        "Board Independence (board_ind)",
+        "Option Pay Share (opt_share)",
+        "Current Listed Boards (curr_boards)"
+      )
+    )
+  )
+
+ggplot(trend_df, aes(x = fyear, y = Mean_Val, group = Series)) +
+  geom_line(linewidth = 0.8, color = "black") +
+  geom_point(size = 2, color = "black") +
+  facet_wrap(~ Series, scales = "free_y", ncol = 1) +
+  scale_x_continuous(breaks = scales::pretty_breaks()) +
+  labs(
+    title = "Annual Cross-Sectional Means Across Sample Fiscal Years",
+    x = "Fiscal Year",
+    y = "Annual Mean"
+  ) +
+  theme_bw() +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    strip.background = element_rect(fill = "grey95")
+  )
+```
+
+\newpage
+
+Figure 3 illustrates the distribution of `|Accruals|` (`abs_acc`) and `ROA` across Board Independence Quartiles (`Q1` to `Q4`, formed programmatically via `cut()` and `quantile()`) using a combined violin density, inner boxplot (`outlier.shape = NA` so extreme points do not compress the scale), and solid dot for each quartile's median. Moving from lower to higher board independence quartiles highlights shifts in central tendency and dispersion for both accrual magnitude and operating returns, giving a clear visual bridge from descriptive patterns to the fixed-effects regressions in Section 4.
+
+```{r quartile-dist-plot, fig.height=5.2, fig.cap="Distribution of |Accruals| and ROA Across Board Independence Quartiles"}
+q_breaks <- quantile(df_eq$board_ind, probs = seq(0, 1, 0.25), na.rm = TRUE)
+
+quart_df <- df_eq %>%
+  mutate(
+    ind_q = cut(
+      board_ind,
+      breaks = q_breaks,
+      include.lowest = TRUE,
+      labels = paste0("Q", seq_len(length(q_breaks) - 1))
+    )
+  ) %>%
+  filter(!is.na(ind_q)) %>%
+  pivot_longer(
+    cols = c(abs_acc, roa),
+    names_to = "Outcome",
+    values_to = "Val"
+  ) %>%
+  mutate(
+    Outcome = factor(
+      recode(
+        Outcome,
+        "abs_acc" = "|Accruals| (Earnings Quality)",
+        "roa"     = "ROA (Accounting Performance)"
+      ),
+      levels = c("|Accruals| (Earnings Quality)", "ROA (Accounting Performance)")
+    )
+  )
+
+med_df <- quart_df %>%
+  group_by(Outcome, ind_q) %>%
+  summarise(med_y = median(Val, na.rm = TRUE), .groups = "drop")
+
+ggplot(quart_df, aes(x = ind_q, y = Val)) +
+  geom_violin(fill = "grey90", color = "grey40", trim = TRUE, scale = "width") +
+  geom_boxplot(width = 0.18, outlier.shape = NA, fill = "white", color = "black") +
+  geom_point(data = med_df, aes(x = ind_q, y = med_y), color = "black", size = 2.2) +
+  facet_wrap(~ Outcome, scales = "free_y", ncol = 1) +
+  labs(
+    title = "|Accruals| and ROA Across Board Independence Quartiles",
+    subtitle = "Violin density, inner boxplot (outliers hidden), and solid point = quartile median",
+    x = "Board Independence Quartile (Q1 = Lowest, Q4 = Highest)",
+    y = "Value"
+  ) +
+  theme_bw() +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    strip.background = element_rect(fill = "grey95")
+  )
+```
+
+\newpage
+
+# Multi-Equation Regression Results ($H_1$–$H_4$)
+
+## Model Specifications
+
+To test $H_1$–$H_4$, we estimate five linear fixed-effects specifications incorporating fiscal-year fixed effects ($\gamma_t$) and two-digit SIC industry fixed effects ($\delta_j$):
+
+**Absolute Accruals ($\vert{}EQ_{i,t}\vert{}$, $H_1$–$H_3$)**
+$$\begin{aligned} \vert{}EQ_{i,t}\vert{} &= \beta_0 + \beta_1 IND_{i,t} + \beta_2 OPT\_MIX_{i,t} + \beta_3 CASH\_PAY_{i,t} + \beta_4 CURR\_BOARDS_{i,t} \\ &\quad + \beta_5 SIZE_{i,t} + \beta_6 LEV_{i,t} + \beta_7 MTB_{i,t} + \gamma_t + \delta_j + \varepsilon_{i,t} \end{aligned}$$
+
+**Signed Accruals ($EQ_{i,t}$, $H_1$–$H_3$)**
+$$\begin{aligned} EQ_{i,t} &= \beta_0 + \beta_1 IND_{i,t} + \beta_2 OPT\_MIX_{i,t} + \beta_3 CASH\_PAY_{i,t} + \beta_4 CURR\_BOARDS_{i,t} \\ &\quad + \beta_5 SIZE_{i,t} + \beta_6 LEV_{i,t} + \beta_7 MTB_{i,t} + \gamma_t + \delta_j + \varepsilon_{i,t} \end{aligned}$$
+
+**Accounting Performance ($ROA_{i,t}$, $H_1$–$H_3$)**
+$$\begin{aligned} ROA_{i,t} &= \beta_0 + \beta_1 IND_{i,t} + \beta_2 OPT\_MIX_{i,t} + \beta_3 CASH\_PAY_{i,t} + \beta_4 CURR\_BOARDS_{i,t} \\ &\quad + \beta_5 SIZE_{i,t} + \beta_6 LEV_{i,t} + \beta_7 MTB_{i,t} + \gamma_t + \delta_j + \varepsilon_{i,t} \end{aligned}$$
+
+**Future 12-Month Abnormal Returns ($CAR_{i,t+1}$, $H_4$ Baseline)**
+$$\begin{aligned} CAR_{i,t+1} &= \beta_0 + \beta_1 IND_{i,t} + \beta_2 OPT\_MIX_{i,t} + \beta_3 CASH\_PAY_{i,t} + \beta_4 CURR\_BOARDS_{i,t} \\ &\quad + \beta_5 SIZE_{i,t} + \beta_6 LEV_{i,t} + \beta_7 MTB_{i,t} + \gamma_t + \delta_j + \varepsilon_{i,t} \end{aligned}$$
+
+**Future 12-Month Abnormal Returns ($CAR_{i,t+1}$, $H_4$ + `|Accruals|` Channel)**
+$$\begin{aligned} CAR_{i,t+1} &= \beta_0 + \beta_1 IND_{i,t} + \beta_2 OPT\_MIX_{i,t} + \beta_3 CASH\_PAY_{i,t} + \beta_4 CURR\_BOARDS_{i,t} \\ &\quad + \beta_5 SIZE_{i,t} + \beta_6 LEV_{i,t} + \beta_7 MTB_{i,t} + \beta_8 \vert{}EQ_{i,t}\vert{} + \gamma_t + \delta_j + \varepsilon_{i,t} \end{aligned}$$
+
+## Earnings Quality and Accounting Performance ($H_1$, $H_2$, $H_3$)
+
+To test how board structure, director remuneration mix, and concurrent board commitments shape financial reporting quality and operating profitability over the 2016–2026 sample period, we estimate linear fixed-effects regressions across $N = 26,101$ firm-year observations winsorized at the 1st and 99th percentiles, controlling for firm size (`ln_assets`), leverage (`leverage`), market-to-book (`mtb`), fiscal-year fixed effects (`fyear_fac`), and 2-digit SIC industry fixed effects (`ind2_fac`). Table 7 reports the full fixed-effects regression estimates across all five models, and Figure 4 compares the point estimates and 95% confidence intervals across the primary outcomes. Across both `|Accruals|` (adjusted $R^2 = 0.1603$) and signed Accruals (adjusted $R^2 = 0.0402$), the empirical evidence aligns with our hypotheses while highlighting distinct operational channels through which governance and board commitments operate.
+
+Under $H_1$, Board Independence exhibits a statistically significant negative association with both `|Accruals|` ($-0.0390$, $\text{SE} = 0.0098$, $p < 0.01$) and signed Accruals ($-0.0510$, $\text{SE} = 0.0122$, $p < 0.01$), while displaying a positive relationship with ROA ($0.0839$, $\text{SE} = 0.0184$, $p < 0.01$, adjusted $R^2 = 0.4884$). Economically, a higher share of non-executive directors is associated with smaller accrual magnitudes and less upward accrual pressure alongside stronger accounting profitability, consistent with more independent board oversight curbing aggressive accrual choices.
+
+Under $H_2$, director compensation mix shows a clear divergence between equity-linked option pay and cash remuneration. Option Pay Share is negatively related to `|Accruals|` ($-0.0139$, $\text{SE} = 0.0050$, $p < 0.01$) and positively related to ROA ($0.0263$, $\text{SE} = 0.0093$, $p < 0.01$), whereas Log Cash Pay has no statistically significant effect on `|Accruals|` ($0.0007$, $\text{SE} = 0.0006$) and a small negative association with signed Accruals ($-0.0030$, $\text{SE} = 0.0008$, $p < 0.01$) and ROA ($-0.0198$, $\text{SE} = 0.0011$, $p < 0.01$). These estimates indicate that relying more heavily on option-based compensation relative to cash pay aligns with lower accrual dispersion and higher operating returns in the cross-section.
+
+Under $H_3$, Current Listed Boards carries a positive and statistically significant coefficient on both `|Accruals|` ($0.0282$, $\text{SE} = 0.0018$, $p < 0.01$) and signed Accruals ($0.0058$, $\text{SE} = 0.0022$, $p < 0.01$), paired with a negative coefficient on ROA ($-0.0840$, $\text{SE} = 0.0033$, $p < 0.01$). As illustrated in Figure 5 (generated via `predict()` holding other covariates and fixed effects at reference levels), predicted `|Accruals|` rises steadily as directors hold more concurrent listed board seats. This pattern is consistent with director time constraints and overcommitment reducing oversight intensity rather than enhancing accrual discipline.
+
+\newpage
+
+```{r regression-table}
+build_fe_formula <- function(lhs, rhs_vars, df, fe_vars = c("fyear_fac", "ind2_fac")) {
+  valid_fe <- fe_vars[vapply(fe_vars, function(v) {
+    v %in% names(df) && nlevels(droplevels(factor(df[[v]]))) >= 2
+  }, logical(1))]
+  as.formula(paste(lhs, "~", paste(c(rhs_vars, valid_fe), collapse = " + ")))
+}
+
+core_rhs <- c("board_ind", "opt_share", "ln_cash_pay", "curr_boards", "ln_assets", "leverage", "mtb")
+
+m_eq_abs <- lm(build_fe_formula("abs_acc", core_rhs, df_eq), data = df_eq)
+m_eq_sgn <- lm(build_fe_formula("acc_comp", core_rhs, df_eq), data = df_eq)
+m_roa    <- lm(build_fe_formula("roa", core_rhs, df_eq), data = df_eq)
+m_ret    <- lm(build_fe_formula("cum_ret_12m", core_rhs, df_ret), data = df_ret)
+m_ret_eq <- lm(build_fe_formula("cum_ret_12m", c(core_rhs, "abs_acc"), df_ret), data = df_ret)
+
+core_terms <- c(
+  "(Intercept)", "board_ind", "opt_share", "ln_cash_pay",
+  "curr_boards", "abs_acc", "ln_assets", "leverage", "mtb"
+)
+
+term_labels <- c(
+  "(Intercept)" = "Intercept",
+  "board_ind"   = "Board Independence",
+  "opt_share"   = "Option Pay Share",
+  "ln_cash_pay" = "Log Cash Pay",
+  "curr_boards" = "Current Listed Boards",
+  "abs_acc"     = "|Accruals|",
+  "ln_assets"   = "Log Assets",
+  "leverage"    = "Leverage",
+  "mtb"         = "Market-to-Book"
+)
+
+make_reg_col <- function(model, col_name) {
+  td <- tidy(model) %>%
+    filter(term %in% core_terms) %>%
+    mutate(
+      stars = case_when(
+        p.value < 0.01 ~ "***",
+        p.value < 0.05 ~ "**",
+        p.value < 0.10 ~ "*",
+        TRUE ~ ""
+      ),
+      cell = sprintf("%.4f%s (%.4f)", estimate, stars, std.error)
+    ) %>%
+    select(term, cell)
+
+  gl <- glance(model)
+  stats <- tibble(
+    term = c("Observations", "R-squared", "Adj. R-squared"),
+    cell = c(
+      format(gl$nobs, big.mark = ","),
+      sprintf("%.4f", gl$r.squared),
+      sprintf("%.4f", gl$adj.r.squared)
+    )
+  )
+
+  out <- bind_rows(td, stats)
+  names(out)[2] <- col_name
+  out
+}
+
+reg_summary_tbl <- make_reg_col(m_eq_abs, "|Accruals|") %>%
+  full_join(make_reg_col(m_eq_sgn, "Signed Accruals"), by = "term") %>%
+  full_join(make_reg_col(m_roa, "ROA"), by = "term") %>%
+  full_join(make_reg_col(m_ret, "Ret t+1"), by = "term") %>%
+  full_join(make_reg_col(m_ret_eq, "Ret t+1 + |Acc|"), by = "term") %>%
+  mutate(
+    order_id = match(term, c(core_terms, "Observations", "R-squared", "Adj. R-squared")),
+    term = recode(term, !!!term_labels)
+  ) %>%
+  arrange(order_id) %>%
+  select(-order_id)
+
+kable(
+  reg_summary_tbl,
+  format = "latex",
+  caption = "Multi-Equation Regressions: Board Governance, Current Listed Boards, Accruals, ROA, and Future Abnormal Returns",
+  align = c("l", rep("r", 5)),
+  booktabs = TRUE
+) %>%
+  kable_styling(latex_options = c("hold_position", "scale_down"), font_size = 8.5) %>%
+  row_spec(0, bold = TRUE)
+```
+
+```{r coef-forest-plot, fig.height=3.6, fig.cap="OLS Coefficient Estimates and 95% Confidence Intervals Across Primary Outcomes"}
+plot_terms <- c("board_ind", "opt_share", "ln_cash_pay", "curr_boards", "ln_assets", "leverage", "mtb")
+term_levels_rev <- rev(unname(term_labels[plot_terms]))
+
+coef_compare <- bind_rows(
+  tidy(m_eq_abs, conf.int = TRUE) %>% mutate(outcome = "|Accruals| (EQ)"),
+  tidy(m_roa, conf.int = TRUE)    %>% mutate(outcome = "ROA (Accounting)"),
+  tidy(m_ret, conf.int = TRUE)    %>% mutate(outcome = "12m Abn. Return (H4)")
+) %>%
+  filter(term %in% plot_terms) %>%
+  mutate(
+    term_clean = factor(recode(term, !!!term_labels), levels = term_levels_rev),
+    outcome    = factor(outcome, levels = c("|Accruals| (EQ)", "ROA (Accounting)", "12m Abn. Return (H4)"))
+  )
+
+ggplot(coef_compare, aes(x = term_clean, y = estimate, ymin = conf.low, ymax = conf.high)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_pointrange(size = 0.35) +
+  coord_flip() +
+  facet_wrap(~ outcome, scales = "free_x", ncol = 3) +
+  labs(
+    title = "Coefficient Estimates and 95% Confidence Intervals Across Outcomes",
+    x = NULL,
+    y = "Coefficient Estimate (95% CI)"
+  ) +
+  theme_bw() +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    strip.background = element_rect(fill = "grey95")
+  )
+```
+
+```{r pred-boards-plot, fig.height=3.6, fig.cap="Predicted |Accruals| Across Current Listed Boards (H3)"}
+grid_boards <- data.frame(
+  curr_boards = seq(
+    from = quantile(df_eq$curr_boards, 0.05, na.rm = TRUE),
+    to   = quantile(df_eq$curr_boards, 0.95, na.rm = TRUE),
+    length.out = 50
+  ),
+  board_ind   = mean(df_eq$board_ind, na.rm = TRUE),
+  opt_share   = mean(df_eq$opt_share, na.rm = TRUE),
+  ln_cash_pay = mean(df_eq$ln_cash_pay, na.rm = TRUE),
+  ln_assets   = mean(df_eq$ln_assets, na.rm = TRUE),
+  leverage    = mean(df_eq$leverage, na.rm = TRUE),
+  mtb         = mean(df_eq$mtb, na.rm = TRUE),
+  fyear_fac   = factor(names(sort(table(df_eq$fyear_fac), decreasing = TRUE))[1], levels = levels(df_eq$fyear_fac)),
+  ind2_fac    = factor(names(sort(table(df_eq$ind2_fac), decreasing = TRUE))[1], levels = levels(df_eq$ind2_fac))
+)
+
+pred_boards <- predict(m_eq_abs, newdata = grid_boards, se.fit = TRUE)
+grid_boards <- grid_boards %>%
+  mutate(
+    fit_val = pred_boards$fit,
+    ci_low  = fit_val - 1.96 * pred_boards$se.fit,
+    ci_high = fit_val + 1.96 * pred_boards$se.fit
+  )
+
+ggplot(grid_boards, aes(x = curr_boards, y = fit_val)) +
+  geom_ribbon(aes(ymin = ci_low, ymax = ci_high), fill = "grey80") +
+  geom_line(linewidth = 0.8, color = "black") +
+  labs(
+    title = "Predicted |Accruals| by Current Listed Boards (H3)",
+    subtitle = "Other predictors and fixed effects held at reference values",
+    x = "Current Listed Boards",
+    y = "Predicted |Accruals|"
+  ) +
+  theme_bw() +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+```
+
+## Future 12-Month Abnormal Returns ($H_4$ & `|Accruals|` Channel)
+
+To evaluate $H_4$, we examine 12-month forward cumulative market-adjusted returns (`cum_ret_12m`) measured starting four months after fiscal year-end across $N = 24,751$ firm-year observations in the baseline fixed-effects model (`m_ret`, adjusted $R^2 = 0.0720$) and $N = 18,116$ observations when `|Accruals|` is added in `m_ret_eq` to test whether accrual magnitude mediates or alters the return relationship (adjusted $R^2 = 0.0808$). Consistent with finance theory on return predictability, explanatory power for 12-month abnormal stock returns is lower than for contemporaneous ROA or `|Accruals|`, reflecting substantial idiosyncratic and market return noise over a full year.
+
+Across the governance and busyness variables in the forward abnormal return models, Board Independence shows a modest positive association with future 12-month abnormal returns both without `|Accruals|` ($0.0776$, $\text{SE} = 0.0440$, $p < 0.10$) and with `|Accruals|` included ($0.1064$, $\text{SE} = 0.0585$, $p < 0.10$). By contrast, Option Pay Share ($-0.0009$ without `|Accruals|`; $-0.0119$ with `|Accruals|`), Log Cash Pay ($0.0004$ and $0.0001$), and Current Listed Boards ($-0.0075$ and $-0.0079$) are statistically indistinguishable from zero at conventional levels, while `|Accruals|` itself enters with a small, insignificant coefficient ($0.0104$, $\text{SE} = 0.0367$) once firm controls and fixed effects are held constant.
+
+Taken together, the cross-equation comparison in Table 7 and Figure 4 shows that board independence, option pay share, and current board commitments have clearer and statistically stronger associations with contemporaneous accrual quality and operating ROA than with 12-month ahead abnormal returns. Among the control variables, larger firms (`ln_assets`) and higher-leverage firms (`leverage`) exhibit lower `|Accruals|` and higher future abnormal returns, whereas higher `mtb` is associated with slightly higher `|Accruals|` and marginally lower ROA and future abnormal returns.
+
+\newpage
+
+# Diagnostics, Bootstrap Inference, and Robustness Checks
+
+## Residual Diagnostics and Bootstrap Inference
+
+To evaluate model fit, error behavior, and sampling uncertainty beyond standard parametric assumptions, we examine residual distributions (Table 8 and Figure 6) alongside empirical bootstrap confidence intervals from `rsample::bootstraps()` across 300 resamples with replacement (Table 9 and Figure 7). Across both primary models, sample residuals are centered at zero by OLS construction ($0.0000$ mean), with a tighter dispersion in the earnings quality model (`|Accruals|`, $N = 26,101$, $\text{SD} = 0.1216$, 5th–95th percentile range $[-0.1380, 0.2178]$) than in the 12-month forward abnormal return model ($N = 24,751$, $\text{SD} = 0.5382$, 5th–95th percentile range $[-0.8702, 0.8550]$).
+
+Plotting residuals against fitted values with a two-dimensional density contour overlay (`geom_density2d()` in Figure 6) highlights that observations in `m_eq_abs` cluster densely around fitted `|Accruals|` values of roughly $0.04$ to $0.09$ with residuals near $0$ to $-0.04$, while exhibiting a downward contour slope at higher fitted values. Because `|Accruals|` is bounded below at zero, low fitted predictions cannot yield large negative residuals whereas high fitted predictions frequently exceed realized accrual magnitudes—a boundary feature that makes non-parametric resampling particularly informative.
+
+Across 300 bootstrap draws on `df_eq` (Table 9 and Figure 7), the empirical bootstrap means and 2.5%–97.5% quantile intervals align closely with the analytical OLS estimates and 95% confidence intervals. Specifically, Board Independence ($-0.0397$ bootstrap mean; 95% CI $[-0.0608, -0.0188]$) and Option Pay Share ($-0.0141$ bootstrap mean; 95% CI $[-0.0189, -0.0098]$) remain strictly negative, Current Listed Boards ($0.0284$ bootstrap mean; 95% CI $[0.0244, 0.0321]$) remains strictly positive, and Log Cash Pay ($0.0007$ bootstrap mean; 95% CI $[-0.0001, 0.0016]$) remains centered near zero.
+
+```{r residual-diagnostics, fig.height=3.6, fig.cap="Two-Dimensional Residual Density vs. Fitted Values for |Accruals|"}
+aug_eq  <- augment(m_eq_abs, data = df_eq)
+aug_ret <- augment(m_ret, data = df_ret)
+
+diag_tbl <- bind_rows(
+  aug_eq %>%
+    summarise(
+      Model      = "Earnings Quality (|Accruals|)",
+      N          = format(n(), big.mark = ","),
+      Mean       = sprintf("%.4f", mean(.resid, na.rm = TRUE)),
+      SD         = sprintf("%.4f", sd(.resid, na.rm = TRUE)),
+      P05        = sprintf("%.4f", quantile(.resid, 0.05, na.rm = TRUE)),
+      Median     = sprintf("%.4f", median(.resid, na.rm = TRUE)),
+      P95        = sprintf("%.4f", quantile(.resid, 0.95, na.rm = TRUE))
+    ),
+  aug_ret %>%
+    summarise(
+      Model      = "Future 12m Abnormal Return (H4)",
+      N          = format(n(), big.mark = ","),
+      Mean       = sprintf("%.4f", mean(.resid, na.rm = TRUE)),
+      SD         = sprintf("%.4f", sd(.resid, na.rm = TRUE)),
+      P05        = sprintf("%.4f", quantile(.resid, 0.05, na.rm = TRUE)),
+      Median     = sprintf("%.4f", median(.resid, na.rm = TRUE)),
+      P95        = sprintf("%.4f", quantile(.resid, 0.95, na.rm = TRUE))
+    )
+)
+
+kable(
+  diag_tbl,
+  format = "latex",
+  caption = "Residual Diagnostics Across Primary Models",
+  align = c("l", "r", "r", "r", "r", "r", "r"),
+  booktabs = TRUE
+) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 9) %>%
+  row_spec(0, bold = TRUE)
+
+ggplot(aug_eq, aes(x = .fitted, y = .resid)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_density2d(color = "grey30", bins = 8) +
+  labs(
+    title = "Residual Density vs. Fitted Values: |Accruals|",
+    subtitle = "Contours show concentration of firm-year residuals after year & industry FE",
+    x = "Fitted |Accruals|",
+    y = "Regression Residual"
+  ) +
+  theme_bw() +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+```
+
+```{r bootstrap-inference, fig.height=4.4, fig.cap="Bootstrap Coefficient Distributions for |Accruals| (300 Resamples)"}
+set.seed(123)
+boot_splits <- bootstraps(df_eq, times = 300)
+
+eq_formula <- formula(m_eq_abs)
+target_terms <- c("board_ind", "opt_share", "ln_cash_pay", "curr_boards")
+
+boot_coefs <- boot_splits %>%
+  mutate(
+    tidied = map(splits, ~ tidy(lm(eq_formula, data = analysis(.x))))
+  ) %>%
+  select(id, tidied) %>%
+  unnest(tidied) %>%
+  filter(term %in% target_terms)
+
+boot_summary <- boot_coefs %>%
+  group_by(term) %>%
+  summarise(
+    boot_mean = mean(estimate, na.rm = TRUE),
+    boot_se   = sd(estimate, na.rm = TRUE),
+    boot_p025 = quantile(estimate, 0.025, na.rm = TRUE),
+    boot_p975 = quantile(estimate, 0.975, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+ols_compare <- tidy(m_eq_abs, conf.int = TRUE) %>%
+  filter(term %in% target_terms) %>%
+  select(term, ols_est = estimate, ols_se = std.error, ols_low = conf.low, ols_high = conf.high) %>%
+  left_join(boot_summary, by = "term") %>%
+  mutate(
+    term_label = recode(
+      term,
+      "board_ind"   = "Board Independence",
+      "opt_share"   = "Option Pay Share",
+      "ln_cash_pay" = "Log Cash Pay",
+      "curr_boards" = "Current Listed Boards"
+    )
+  )
+
+boot_kable <- ols_compare %>%
+  transmute(
+    Predictor         = term_label,
+    `OLS Est. (SE)`   = sprintf("%.4f (%.4f)", ols_est, ols_se),
+    `OLS 95% CI`      = sprintf("[%.4f, %.4f]", ols_low, ols_high),
+    `Boot. Mean (SE)` = sprintf("%.4f (%.4f)", boot_mean, boot_se),
+    `Boot. 95% CI`    = sprintf("[%.4f, %.4f]", boot_p025, boot_p975)
+  )
+
+kable(
+  boot_kable,
+  format = "latex",
+  caption = "Bootstrap vs. OLS Inference (300 Resamples) for |Accruals|",
+  align = c("l", "r", "r", "r", "r"),
+  booktabs = TRUE
+) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 9) %>%
+  row_spec(0, bold = TRUE)
+
+boot_plot_df <- boot_coefs %>%
+  mutate(
+    term_label = recode(
+      term,
+      "board_ind"   = "Board Independence",
+      "opt_share"   = "Option Pay Share",
+      "ln_cash_pay" = "Log Cash Pay",
+      "curr_boards" = "Current Listed Boards"
+    )
+  )
+
+vlines_df <- ols_compare %>%
+  mutate(
+    term_label = recode(
+      term,
+      "board_ind"   = "Board Independence",
+      "opt_share"   = "Option Pay Share",
+      "ln_cash_pay" = "Log Cash Pay",
+      "curr_boards" = "Current Listed Boards"
+    )
+  )
+
+ggplot(boot_plot_df, aes(x = estimate)) +
+  geom_histogram(bins = 30, fill = "grey70", color = "grey30") +
+  geom_vline(data = vlines_df, aes(xintercept = ols_est), color = "black", linewidth = 0.7) +
+  geom_vline(data = vlines_df, aes(xintercept = boot_p025), linetype = "dashed", color = "grey20") +
+  geom_vline(data = vlines_df, aes(xintercept = boot_p975), linetype = "dashed", color = "grey20") +
+  facet_wrap(~ term_label, scales = "free_x", nrow = 2) +
+  labs(
+    title = "Bootstrap Coefficient Distributions for |Accruals| (300 Draws)",
+    subtitle = "Solid line = OLS estimate; dashed lines = 2.5% and 97.5% bootstrap quantiles",
+    x = "Bootstrap Coefficient Estimate",
+    y = "Count"
+  ) +
+  theme_bw() +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    strip.background = element_rect(fill = "grey95")
+  )
+```
+
+## Alternative Specifications and Sensitivity Checks
+
+To verify that our inferences are not fragile to specification choices, industry composition, or within-firm serial correlation, we conduct three sensitivity checks in Tables 10 and 11. First, evaluating signed accruals (`acc_comp`) alongside absolute accrual magnitude (`abs_acc`) in Table 7 distinguishes directional accrual shifts from overall accrual dispersion, confirming that Board Independence and Current Listed Boards carry consistent signs across both formulations while Option Pay Share operates primarily on accrual magnitude. Second, Table 10 compares alternative specifications via `update()`—excluding `mtb` (`m_eq_no_mtb` and `m_ret_no_mtb`) as well as excluding regulated financial institutions (2-digit SIC 60–69) and utilities (2-digit SIC 49) from the `|Accruals|` and `ROA` models (`m_eq_nonfin` and `m_roa_nonfin`) to ensure distinct financial/utility balance-sheet structures do not drive our results. Third, because governance variables persist within firms over time, Table 11 recomputes standard errors clustered by firm (`gvkey`) across our primary fixed-effects models (`m_eq_abs`, `m_roa`, and `m_ret`), confirming that all main $H_1$–$H_3$ findings remain statistically robust under firm-level clustering.
+
+\newpage
+
+```{r sensitivity-table}
+m_eq_no_mtb  <- update(m_eq_abs, . ~ . - mtb)
+m_ret_no_mtb <- update(m_ret, . ~ . - mtb)
+
+df_eq_nonfin <- df_eq %>%
+  filter(!(ind2_code %in% c("49", as.character(60:69)))) %>%
+  mutate(
+    fyear_fac = droplevels(fyear_fac),
+    ind2_fac  = droplevels(ind2_fac)
+  )
+
+m_eq_nonfin  <- lm(build_fe_formula("abs_acc", core_rhs, df_eq_nonfin), data = df_eq_nonfin)
+m_roa_nonfin <- lm(build_fe_formula("roa", core_rhs, df_eq_nonfin), data = df_eq_nonfin)
+
+rob_tbl <- make_reg_col(m_eq_no_mtb, "|Acc| (No MTB)") %>%
+  full_join(make_reg_col(m_eq_nonfin, "|Acc| (Excl. Fin/Util)"), by = "term") %>%
+  full_join(make_reg_col(m_roa_nonfin, "ROA (Excl. Fin/Util)"), by = "term") %>%
+  full_join(make_reg_col(m_ret_no_mtb, "Ret t+1 (No MTB)"), by = "term") %>%
+  mutate(
+    order_id = match(term, c(core_terms, "Observations", "R-squared", "Adj. R-squared")),
+    term = recode(term, !!!term_labels)
+  ) %>%
+  arrange(order_id) %>%
+  select(-order_id)
+
+kable(
+  rob_tbl,
+  format = "latex",
+  caption = "Specification and Subsample Sensitivity: Excluding Market-to-Book and Financial/Utility Firms",
+  align = c("l", rep("r", 4)),
+  booktabs = TRUE
+) %>%
+  kable_styling(latex_options = c("hold_position", "scale_down"), font_size = 8.5) %>%
+  row_spec(0, bold = TRUE)
+```
+
+```{r clustered-se-table}
+make_cluster_col <- function(model, data_df, cluster_var, col_name) {
+  X <- model.matrix(model)
+  e <- residuals(model)
+  idx <- if (is.null(model$na.action)) seq_len(nrow(data_df)) else -as.integer(model$na.action)
+  cl <- as.factor(data_df[[cluster_var]][idx])
+
+  N <- nrow(X)
+  K <- ncol(X)
+  G <- nlevels(cl)
+
+  scores <- X * as.numeric(e)
+  cluster_sums <- rowsum(scores, cl, reorder = FALSE)
+  meat <- crossprod(cluster_sums)
+  bread <- chol2inv(qr.R(model$qr))
+
+  adj <- (G / (G - 1)) * ((N - 1) / (N - K))
+  vcov_cl <- adj * (bread %*% meat %*% bread)
+
+  est <- coef(model)
+  se_cl <- sqrt(diag(vcov_cl))
+  t_stat <- est / se_cl
+  p_val <- 2 * pt(abs(t_stat), df = G - 1, lower.tail = FALSE)
+
+  tibble(
+    term = names(est),
+    estimate = est,
+    std.error = se_cl,
+    p.value = p_val
+  ) %>%
+    filter(term %in% core_terms) %>%
+    mutate(
+      stars = case_when(
+        p.value < 0.01 ~ "***",
+        p.value < 0.05 ~ "**",
+        p.value < 0.10 ~ "*",
+        TRUE ~ ""
+      ),
+      cell = sprintf("%.4f%s (%.4f)", estimate, stars, std.error)
+    ) %>%
+    select(term, cell) %>%
+    bind_rows(
+      tibble(
+        term = c("Observations", "Firm Clusters"),
+        cell = c(format(N, big.mark = ","), format(G, big.mark = ","))
+      )
+    ) %>%
+    rename(!!col_name := cell)
+}
+
+cl_tbl <- make_cluster_col(m_eq_abs, df_eq, "gvkey", "|Accruals| (Clustered)") %>%
+  full_join(make_cluster_col(m_roa, df_eq, "gvkey", "ROA (Clustered)"), by = "term") %>%
+  full_join(make_cluster_col(m_ret, df_ret, "gvkey", "Ret t+1 (Clustered)"), by = "term") %>%
+  mutate(
+    order_id = match(term, c(core_terms, "Observations", "Firm Clusters")),
+    term = recode(term, !!!term_labels)
+  ) %>%
+  arrange(order_id) %>%
+  select(-order_id)
+
+kable(
+  cl_tbl,
+  format = "latex",
+  caption = "Firm-Clustered Standard Errors (gvkey) Across Primary Fixed-Effects Models",
+  align = c("l", rep("r", 3)),
+  booktabs = TRUE
+) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 9) %>%
+  row_spec(0, bold = TRUE)
+```
+
+\newpage
+
+# Conclusion, Limitations, and References
+
+## Summary of Empirical Findings
+
+Using a multi-year panel of U.S. publicly traded firms from 2016 through 2026 constructed across BoardEx North America, Compustat, and CRSP ($N = 26,101$ firm-year observations for earnings quality and operating profitability, and $N = 24,751$ for baseline 12-month forward abnormal returns), this study investigates how board independence, director remuneration mix, and concurrent board commitments shape financial reporting quality, accounting performance, and subsequent stock returns. Across our multi-equation fixed-effects specifications, 300-draw bootstrap inference checks, and firm-clustered sensitivity analyses, the empirical evidence provides clear support for the governance and board-busyness mechanisms hypothesized in $H_1$–$H_3$, alongside more modest return predictability under $H_4$.
+
+First, consistent with $H_1$, higher board independence (`board_ind`) is significantly associated with smaller absolute accruals ($-0.0390$, $p < 0.01$), lower signed accruals ($-0.0510$, $p < 0.01$), and stronger operating return on assets ($0.0839$, $p < 0.01$). These estimates reinforce the monitoring perspective that a higher proportion of non-executive directors constrains aggressive accrual choices and upward earnings management while supporting stronger operating profitability.
+
+Second, in line with $H_2$, director compensation structure exhibits a sharp divergence between equity-linked option awards and cash remuneration. A higher option pay share (`opt_share`) is negatively related to accrual magnitude ($-0.0139$, $p < 0.01$) and positively related to ROA ($0.0263$, $p < 0.01$), whereas higher cash pay (`ln_cash_pay`) has no significant effect on absolute accruals ($0.0007$) and carries negative associations with signed accruals ($-0.0030$, $p < 0.01$) and ROA ($-0.0198$, $p < 0.01$). Relying more heavily on option-based incentives relative to fixed cash fees appears to align outside directors more closely with reporting discipline and operating efficiency.
+
+Third, consistent with $H_3$, concurrent listed board seats (`curr_boards`) are positively and significantly associated with both absolute accruals ($0.0282$, $p < 0.01$) and signed accruals ($0.0058$, $p < 0.01$), paired with a pronounced negative association with ROA ($-0.0840$, $p < 0.01$). Rather than enhancing oversight through broader network experience, holding multiple simultaneous public board seats is consistent with director time constraints and overcommitment weakening monitoring intensity.
+
+Fourth, evaluating $H_4$ over a 12-month post-disclosure window beginning four months after fiscal year-end shows that board independence carries a modest positive relationship with future market-adjusted returns ($0.0776$, $p < 0.10$ in the baseline model; $0.1064$, $p < 0.10$ when controlling for `|Accruals|`), whereas option pay share, cash pay, concurrent listed boards, and `|Accruals|` ($0.0104$, $p > 0.10$) are statistically indistinguishable from zero. Taken together, governance quality and director workload exert substantially stronger and more direct effects on contemporaneous accrual discipline and operating profitability than on one-year-ahead abnormal stock returns. For corporate boards, nominating committees, and institutional investors, these findings imply that formal board independence should be paired with limits on director overboarding and equity-aligned compensation structures to safeguard financial reporting quality.
+
+## Limitations and Future Research
+
+Several methodological and data limitations qualify our results and suggest useful extensions:
+
+- **Endogeneity and Unobserved Firm–Governance Matching:** Board composition and director compensation packages are endogenously chosen rather than randomly assigned. Unobserved firm attributes, managerial bargaining power, or expectations of future operating and reporting conditions can simultaneously affect governance choices and $|EQ_{i,t}|$, $ROA_{i,t}$, or $CAR_{i,t+1}$, creating potential reverse causality and omitted variable bias.
+- **Measurement and Sample Window Constraints:** Balance-sheet total accruals scaled by average total assets ($EQ_{i,t}$ and $|EQ_{i,t}|$) measure total accrual intensity rather than isolating discretionary manipulation from normal operating fluctuations, and they do not distinguish confirmed financial misstatements from legitimate business growth. In addition, for fiscal years ending in late 2025 or 2026, forward 12-month return windows (months $+4$ to $+15$ after `datadate`) may be partially truncated or missing depending on the latest monthly CRSP coverage in the extract.
+- **Quasi-Experimental and Instrumental Extensions:** Future work can pursue stronger causal identification using instrumental variable (IV) strategies (such as plausibly exogenous variation in local director availability or peer-board governance practices, subject to relevance and exclusion checks) or difference-in-differences (DiD) designs around governance mandates, listing standards, or director pay changes. Examining real earnings management (such as abnormal operating cash flows, production costs, or discretionary expenses) and audit committee composition would also provide complementary evidence.
+
+## References
+
+Adams, R. B., & Ferreira, D. (2007). A theory of friendly boards. *The Journal of Finance*, 62(1), 217–250.
+
+Beasley, M. S. (1996). An empirical analysis of the relation between the board of director composition and financial statement fraud. *The Accounting Review*, 71(4), 443–465.
+
+Coles, J. L., Daniel, N. D., & Naveen, L. (2008). Boards: Does one size fit all? *Journal of Financial Economics*, 87(2), 329–356.
+
+Core, J. E., Guay, W. R., & Rusticus, T. O. (2006). Does weak governance cause weak stock returns? An examination of firm operating performance and investors' expectations. *The Journal of Finance*, 61(2), 655–687.
+
+Dechow, P. M., Sloan, R. G., & Sweeney, A. P. (1995). Detecting earnings management. *The Accounting Review*, 70(2), 193–225.
+
+Fama, E. F., & Jensen, M. C. (1983). Separation of ownership and control. *Journal of Law and Economics*, 26(2), 301–325.
+
+Ferris, S. P., Jagannathan, M., & Pritchard, A. C. (2003). Too busy to mind the business? Monitoring by directors with multiple board appointments. *The Journal of Finance*, 58(3), 1087–1111.
+
+Fich, E. M., & Shivdasani, A. (2006). Are busy boards effective monitors? *The Journal of Finance*, 61(2), 689–724.
+
+Field, L., Lowry, M., & Mkrtchyan, A. (2013). Are busy boards detrimental? *Journal of Financial Economics*, 109(1), 63–82.
+
+Gompers, P., Ishii, J., & Metrick, A. (2003). Corporate governance and equity prices. *The Quarterly Journal of Economics*, 118(1), 107–156.
+
+Jensen, M. C., & Meckling, W. H. (1976). Theory of the firm: Managerial behavior, agency costs and ownership structure. *Journal of Financial Economics*, 3(4), 305–360.
+
+Klein, A. (2002). Audit committee, board of director characteristics, and earnings management. *Journal of Accounting and Economics*, 33(3), 375–400.
+
+Sloan, R. G. (1996). Do stock prices fully reflect information in accruals and cash flows about future earnings? *The Accounting Review*, 71(3), 289–315.
+
+Srinivasan, S. (2005). Consequences of financial reporting failure for outside directors: Evidence from accounting restatements and audit committee members. *Journal of Accounting Research*, 43(2), 291–334.
+
+Yermack, D. (2004). Remuneration, retention, and reputation incentives for outside directors. *The Journal of Finance*, 59(5), 2281–2308.
+
+**Data Sources**: BoardEx North America (`na_wrds_company_profile`, `na_dir_standard_remun`, `na_options_compensation`, `na_board_characteristics`), Compustat North America (`comp.funda`, `comp.company`), and Center for Research in Security Prices (`crsp.ccmxpf_lnkhist`, `crsp.msf`, `crsp.msi`), accessed via Wharton Research Data Services (WRDS).
